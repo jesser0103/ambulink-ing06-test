@@ -1,0 +1,91 @@
+name: ambulink-demo
+
+services:
+  # ---------------------------------------------------------------- API
+  api:
+    build: ./api
+    image: ambulink-demo-api:0.1.0
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://${APP_DB_USER:?définir APP_DB_USER dans .env}:${APP_DB_PASSWORD:?définir APP_DB_PASSWORD dans .env}@db:5432/${POSTGRES_DB:?définir POSTGRES_DB dans .env}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/ready', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    # Durcissement : non-root (Dockerfile), FS en lecture seule, aucune capability
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+    networks:
+      - edge
+      - backend
+
+  # ----------------------------------------------------------------- DB
+  db:
+    image: postgres:16.16-alpine # version figée, jamais :latest
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?définir POSTGRES_USER dans .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?définir POSTGRES_PASSWORD dans .env}
+      POSTGRES_DB: ${POSTGRES_DB:?définir POSTGRES_DB dans .env}
+      APP_DB_USER: ${APP_DB_USER:?définir APP_DB_USER dans .env}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?définir APP_DB_PASSWORD dans .env}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    # Aucun port publié : la base n'est joignable que depuis le réseau "backend"
+    networks:
+      - backend
+
+  # ------------------------------------------------------------- Backup
+  # Sauvegarde ponctuelle (profil "ops") :  docker compose run --rm backup
+  # À planifier avec cron / un CronJob Kubernetes.
+  backup:
+    profiles: ["ops"]
+    image: postgres:16.16-alpine
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER:?définir POSTGRES_USER dans .env}
+      PGDATABASE: ${POSTGRES_DB:?définir POSTGRES_DB dans .env}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+    command: >
+      sh -c 'pg_dump -h "$$PGHOST" -U "$$PGUSER" -Fc "$$PGDATABASE"
+      > "/backups/ambulink_$$(date +%Y%m%d_%H%M%S).dump"'
+    volumes:
+      - ./backups:/backups
+    networks:
+      - backend
+
+volumes:
+  db-data:
+
+networks:
+  edge: # accessible depuis l'hôte (API uniquement)
+  backend:
+    internal: true # pas d'accès sortant ni entrant : réseau API <-> DB isolé
